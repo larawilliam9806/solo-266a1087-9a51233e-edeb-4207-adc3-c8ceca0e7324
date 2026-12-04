@@ -1,0 +1,26 @@
+services:
+  pool:
+    build: .
+    image: elastic-execution-pool:1.0.0
+    container_name: elastic-execution-pool
+    ports:
+      - "${POOL_PORT:-8000}:8000"
+    environment:
+      MAX_WORKERS: "${MAX_WORKERS:-4}"
+      IDLE_TIMEOUT_SECONDS: "${IDLE_TIMEOUT_SECONDS:-2.0}"
+      FAST_JOB_SECONDS: "${FAST_JOB_SECONDS:-0.2}"
+      SLOW_JOB_SECONDS: "${SLOW_JOB_SECONDS:-1.5}"
+      START_DELAY_SECONDS: "${START_DELAY_SECONDS:-0.0}"
+      EXIT_DELAY_SECONDS: "${EXIT_DELAY_SECONDS:-0.0}"
+      FAIL_NEXT_START: "${FAIL_NEXT_START:-false}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status==200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
