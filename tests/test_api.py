@@ -33,6 +33,20 @@ def wait(client, predicate, timeout=10.0):
     raise AssertionError("condition not met in time")
 
 
+def wait_job(client, job_id, terminal, timeout=25.0):
+    """Poll the ORIGINAL job id until it reaches one of ``terminal``."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        response = client.get("/jobs/" + job_id)
+        assert response.status_code == 200, response.text
+        last = response.json()
+        if last["status"] in terminal:
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not reach {terminal}; last={last}")
+
+
 def test_health_and_status(client):
     assert client.get("/healthz").json()["slots_limit"] == 2
     status = client.get("/pool/status").json()
@@ -98,3 +112,63 @@ def test_slot_limit_is_never_exceeded_over_http(client):
         time.sleep(0.05)
     assert peak <= 2
     assert client.get("/pool/status").json()["counters"]["peak_slots"] <= 2
+
+
+def test_worker_exit_recovery_contract_over_http(client):
+    # 1) Exit BEFORE the start confirmation: the same job id is requeued and
+    #    a healthy replacement subprocess runs it to success once.
+    response = client.post(
+        "/jobs", json={"kind": "fast", "fault": "exit_before_claim"}
+    )
+    assert response.status_code == 202
+    before_id = response.json()["job_ids"][0]
+    before = wait_job(client, before_id, {"succeeded"})
+    assert before["id"] == before_id
+    assert before["status"] == "succeeded"
+    assert before["attempts"] == 1
+    assert before["fault"] is None  # injection consumed by the dead attempt
+
+    events = client.get("/pool/events", params={"limit": 200}).json()["events"]
+    assert any(
+        e["event"] == "job_requeued" and e.get("job_id") == before_id
+        for e in events
+    )
+
+    # 2) Exit AFTER the start confirmation, with no completion report:
+    #    failed with an explicit process-exit cause and never rerun.
+    response = client.post(
+        "/jobs", json={"kind": "fast", "fault": "exit_after_claim"}
+    )
+    assert response.status_code == 202
+    after_claim_id = response.json()["job_ids"][0]
+    after_claim = wait_job(client, after_claim_id, {"failed"})
+    assert after_claim["id"] == after_claim_id
+    assert after_claim["attempts"] == 1
+    assert "exited" in (after_claim["error"] or "").lower()
+    time.sleep(1.0)
+    unchanged = client.get("/jobs/" + after_claim_id).json()
+    assert unchanged["status"] == "failed"
+    assert unchanged["attempts"] == 1
+    events = client.get("/pool/events", params={"limit": 200}).json()["events"]
+    assert any(
+        e["event"] == "job_failed_worker_exited"
+        and e.get("job_id") == after_claim_id
+        for e in events
+    )
+
+    # 3) The completion report was sent before exit; it must settle the job
+    #    even if the supervisor reads it only during reclamation.
+    response = client.post(
+        "/jobs", json={"kind": "fast", "fault": "exit_after_complete"}
+    )
+    assert response.status_code == 202
+    complete_id = response.json()["job_ids"][0]
+    complete = wait_job(client, complete_id, {"succeeded"})
+    assert complete["id"] == complete_id
+    assert complete["status"] == "succeeded"
+    assert complete["attempts"] == 1
+    assert complete["duration_ms"] is not None and complete["duration_ms"] >= 30
+
+    # An unknown fault directive is rejected at the API boundary.
+    bad = client.post("/jobs", json={"kind": "fast", "fault": "nope"})
+    assert bad.status_code == 422

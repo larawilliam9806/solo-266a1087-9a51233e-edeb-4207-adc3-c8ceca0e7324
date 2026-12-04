@@ -21,6 +21,17 @@ class SubmitRequest(BaseModel):
     )
     payload: dict = Field(default_factory=dict, description="Opaque job payload.")
     count: int = Field(1, ge=1, le=500, description="Number of identical jobs to enqueue.")
+    fault: Optional[Literal[
+        "exit_before_claim",
+        "exit_after_claim",
+        "exit_after_complete",
+    ]] = Field(
+        None,
+        description=(
+            "Recovery-verification injection: make the worker exit at the "
+            "chosen point of the first attempt. Omit for normal execution."
+        ),
+    )
 
 
 class SubmitResponse(BaseModel):
@@ -82,7 +93,12 @@ def create_app(config: Optional[PoolConfig] = None) -> FastAPI:
     @app.post("/jobs", response_model=SubmitResponse, status_code=202)
     async def submit_jobs(request: SubmitRequest) -> SubmitResponse:
         try:
-            jobs = pool.submit(request.kind, request.payload, request.count)
+            jobs = pool.submit(
+                request.kind,
+                request.payload,
+                request.count,
+                fault=request.fault,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except RuntimeError as exc:

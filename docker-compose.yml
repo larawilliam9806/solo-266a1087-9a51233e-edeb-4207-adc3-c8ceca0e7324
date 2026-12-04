@@ -24,3 +24,20 @@ services:
       retries: 3
       start_period: 5s
     restart: unless-stopped
+
+  # One-shot recovery verification against the pool on the compose network.
+  #   docker compose up --build -d pool
+  #   docker compose run --rm recovery-demo
+  # Or run the same script from the host:
+  #   python3 scripts/recovery_demo.py
+  recovery-demo:
+    build: .
+    image: elastic-execution-pool:1.0.0
+    container_name: elastic-execution-recovery-demo
+    depends_on:
+      pool:
+        condition: service_healthy
+    environment:
+      BASE_URL: http://pool:8000
+    command: ["python", "scripts/recovery_demo.py"]
+    restart: "no"

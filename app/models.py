@@ -31,6 +31,30 @@ class WorkerState(str, Enum):
     FAILED = "failed"      # could not start (transient, slot not held)
 
 
+# Recovery-verification fault injections, attached to a single job attempt.
+# They simulate a CI subprocess dying at the three points the reclamation
+# contract must handle.  The directive is consumed by the dying attempt and
+# cleared when a job is requeued, so the replacement run executes normally.
+FAULT_EXIT_BEFORE_CLAIM = "exit_before_claim"
+FAULT_EXIT_AFTER_CLAIM = "exit_after_claim"
+FAULT_EXIT_AFTER_COMPLETE = "exit_after_complete"
+
+VALID_JOB_FAULTS = frozenset(
+    {
+        FAULT_EXIT_BEFORE_CLAIM,
+        FAULT_EXIT_AFTER_CLAIM,
+        FAULT_EXIT_AFTER_COMPLETE,
+    }
+)
+
+# Distinct non-zero exit codes make the death point visible in reap events.
+FAULT_EXIT_CODES = {
+    FAULT_EXIT_BEFORE_CLAIM: 21,
+    FAULT_EXIT_AFTER_CLAIM: 22,
+    FAULT_EXIT_AFTER_COMPLETE: 23,
+}
+
+
 @dataclass
 class Job:
     id: str
@@ -44,6 +68,9 @@ class Job:
     attempts: int = 0
     error: Optional[str] = None
     duration_ms: Optional[int] = None
+    # Recovery-testing fault injected into the current (first) attempt.
+    # Cleared when the job is requeued after a pre-confirmation exit.
+    fault: Optional[str] = None
 
     @property
     def wait_seconds(self) -> Optional[float]:
@@ -66,6 +93,7 @@ class Job:
             "wait_seconds": self.wait_seconds,
             "duration_ms": self.duration_ms,
             "error": self.error,
+            "fault": self.fault,
         }
 
 
@@ -143,4 +171,9 @@ __all__ = [
     "WorkerState",
     "TERMINAL_JOB_STATUSES",
     "new_job_id",
+    "VALID_JOB_FAULTS",
+    "FAULT_EXIT_BEFORE_CLAIM",
+    "FAULT_EXIT_AFTER_CLAIM",
+    "FAULT_EXIT_AFTER_COMPLETE",
+    "FAULT_EXIT_CODES",
 ]

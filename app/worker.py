@@ -24,6 +24,13 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .models import (
+    FAULT_EXIT_AFTER_CLAIM,
+    FAULT_EXIT_AFTER_COMPLETE,
+    FAULT_EXIT_BEFORE_CLAIM,
+    FAULT_EXIT_CODES,
+)
+
 
 @dataclass(frozen=True)
 class WorkerSettings:
@@ -98,7 +105,19 @@ def worker_main(
 
         job_id = task["job_id"]
         kind = task["kind"]
+        fault = task.get("fault") or None
+
+        # Recovery-verification hook: the subprocess dies at a controlled
+        # point, mimicking a CI worker that exits after taking a test job.
+        # os._exit skips cleanup so the death is unmistakable; any event
+        # already written to the pipe stays buffered for the supervisor.
+        if fault == FAULT_EXIT_BEFORE_CLAIM:
+            os._exit(FAULT_EXIT_CODES[FAULT_EXIT_BEFORE_CLAIM])
+
         _send(event_conn, "claimed", {"worker_id": worker_id, "job_id": job_id})
+
+        if fault == FAULT_EXIT_AFTER_CLAIM:
+            os._exit(FAULT_EXIT_CODES[FAULT_EXIT_AFTER_CLAIM])
 
         started = time.monotonic()
         status = "succeeded"
@@ -125,6 +144,11 @@ def worker_main(
                 "duration_ms": int((time.monotonic() - started) * 1000),
             },
         )
+
+        if fault == FAULT_EXIT_AFTER_COMPLETE:
+            # The completion report was handed to the pipe before this exit;
+            # the supervisor may only read it during reclamation.
+            os._exit(FAULT_EXIT_CODES[FAULT_EXIT_AFTER_COMPLETE])
 
         # Fresh idle window for a possible next batch.  If a stop message is
         # already queued, the next poll returns immediately.

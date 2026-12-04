@@ -26,6 +26,7 @@ from .models import (
     Job,
     JobStatus,
     TERMINAL_JOB_STATUSES,
+    VALID_JOB_FAULTS,
     WorkerRecord,
     WorkerState,
     new_job_id,
@@ -33,6 +34,16 @@ from .models import (
 from .worker import WorkerSettings, worker_main
 
 _VALID_KINDS = {"fast", "slow"}
+
+
+def _normalize_fault(fault: Optional[str]) -> Optional[str]:
+    if fault is None or fault == "none":
+        return None
+    if fault not in VALID_JOB_FAULTS:
+        raise ValueError(
+            f"unknown fault {fault!r}; expected one of {sorted(VALID_JOB_FAULTS)}"
+        )
+    return fault
 
 
 class PoolManager:
@@ -101,6 +112,9 @@ class PoolManager:
             try:
                 worker.proc.terminate()
                 worker.proc.join(timeout=1.0)
+                if worker.proc.exitcode is None:
+                    worker.proc.kill()
+                    worker.proc.join(timeout=1.0)
             except Exception:  # pragma: no cover - defensive
                 pass
             self._forget_worker(worker, reason="force_terminated")
@@ -138,12 +152,17 @@ class PoolManager:
     # Public API used by the FastAPI routes
     # ------------------------------------------------------------------
     def submit(
-        self, kind: str, payload: Optional[dict] = None, count: int = 1
+        self,
+        kind: str,
+        payload: Optional[dict] = None,
+        count: int = 1,
+        fault: Optional[str] = None,
     ) -> list[Job]:
         if kind not in _VALID_KINDS:
             raise ValueError(
                 f"unknown job kind {kind!r}; expected one of {sorted(_VALID_KINDS)}"
             )
+        fault = _normalize_fault(fault)
         if self._stopping:
             raise RuntimeError("pool is shutting down")
         count = max(1, min(int(count), 500))
@@ -155,6 +174,7 @@ class PoolManager:
                 payload=dict(payload or {}),
                 status=JobStatus.QUEUED,
                 created_at=round(time.time(), 4),
+                fault=fault,
             )
             self.jobs[job.id] = job
             self._pending.append(job.id)
@@ -289,28 +309,66 @@ class PoolManager:
         self._spawn_for_queue()
 
     def _drain_events(self, limit: int = 1000) -> None:
-        for _ in range(limit):
-            worker = None
-            for candidate in self.workers.values():
-                conn = getattr(candidate, "event_conn", None)
-                if conn is None:
-                    continue
-                try:
-                    ready = conn.poll()
-                except (OSError, EOFError):
-                    ready = False
-                if ready:
-                    worker = candidate
+        """Drain every event currently buffered on every worker pipe.
+
+        Each call reads at most ``limit`` events; a worker with a readable
+        event is serviced one message at a time and the scan restarts, so
+        FIFO order across workers is not required (each pipe is independent).
+        """
+        drained = 0
+        while drained < limit:
+            for candidate in list(self.workers.values()):
+                if self._drain_one_event(candidate):
+                    drained += 1
                     break
-            if worker is None:
+            else:
+                # No worker had a readable event.
                 return
-            try:
-                kind, payload = worker.event_conn.recv()
-            except (OSError, EOFError, ValueError):
-                # The child died; its slot is released by _reap_workers.
-                self._close_worker_conns(worker)
-                continue
-            self._handle_event(kind, payload)
+
+    def _drain_one_event(self, worker: WorkerRecord) -> bool:
+        """Read and handle one buffered event from ``worker``.
+
+        Returns ``True`` when an event was consumed.  A closed/EOF/broken
+        pipe yields ``False``; the reaper's final flush and job recovery are
+        responsible for the consequences of a dead worker.
+        """
+        conn = getattr(worker, "event_conn", None)
+        if conn is None:
+            return False
+        try:
+            ready = conn.poll()
+        except (OSError, EOFError, ValueError):
+            return False
+        if not ready:
+            return False
+        try:
+            kind, payload = conn.recv()
+        except (EOFError, OSError, ValueError):
+            # The child closed its end (often right after exiting).  Any
+            # earlier messages have already been delivered; the reaper
+            # performs one more flush before recovery.
+            return False
+        self._handle_event(kind, payload)
+        return True
+
+    def _flush_worker_events(self, worker: WorkerRecord, limit: int = 1000) -> int:
+        """Non-blocking final drain of a worker's event pipe at reclamation.
+
+        Reports the child emitted before exit can still be sitting in the
+        pipe when the process is observed dead.  They are authoritative:
+        start confirmations move a job to running and completion reports
+        settle it, *even if they are only read here*.
+        """
+        count = 0
+        while count < limit and self._drain_one_event(worker):
+            count += 1
+        if count:
+            self._events.add(
+                "worker_events_read_at_reap",
+                worker_id=worker.worker_id,
+                count=count,
+            )
+        return count
 
     def _handle_event(self, kind: str, payload: dict[str, Any]) -> None:
         worker_id = payload.get("worker_id")
@@ -450,76 +508,123 @@ class PoolManager:
     def _reap_workers(self) -> None:
         for worker in list(self.workers.values()):
             proc = worker.proc
-            if proc.is_alive() or proc.exitcode is None:
+            if proc is None:
+                self._forget_worker(worker, reason="missing_process_handle")
+                continue
+            # Only reclaim a process whose exit the OS has confirmed.
+            # is_alive() polls the underlying Popen and reaps the zombie.
+            if proc.is_alive():
                 continue
             self._forget_worker(worker, reason="reaped")
 
     def _forget_worker(self, worker: WorkerRecord, reason: str) -> None:
-        """Release the slot of a worker whose process is confirmed dead."""
+        """Reclaim a confirmed-dead worker and release its slot.
+
+        Order matters for the recovery contract:
+
+        1. Confirm the process is dead (``join(0)`` / exit code).  The slot
+           is counted until the worker record is removed below.
+        2. Do a final non-blocking read of the event pipe.  Start
+           confirmations and completion reports sent before exit are applied
+           here if the regular tick drain did not get to them.
+        3. Resolve jobs still linked to this worker by status:
+           no start confirmation -> requeue under the same job id;
+           confirmed start without a completion report -> mark failed
+           (process exited), never auto-rerun; terminal jobs are untouched.
+        4. Remove the record (slot returned) and close the pipes.  The next
+           dispatch/spawn step of the tick can give the freed slot to other
+           subprocesses immediately.
+        """
         try:
             proc = worker.proc
-            proc.join(timeout=0)
-            exitcode = proc.exitcode
-            self._recover_orphaned_tasks(worker)
-            self.workers.pop(worker.worker_id, None)
-            self._close_worker_conns(worker)
-            self._events.add(
-                "worker_slot_released",
-                worker_id=worker.worker_id,
-                exitcode=exitcode,
-                reason=reason,
-                slots_used=len(self.workers),
-            )
+            exitcode: Optional[int] = None
+            if proc is not None:
+                proc.join(timeout=0)
+                exitcode = proc.exitcode
+                if exitcode is None and proc.is_alive():
+                    # The process is still running; never release its slot.
+                    return
         except Exception as exc:  # pragma: no cover - defensive
-            self.workers.pop(worker.worker_id, None)
             self._events.add(
                 "worker_reap_error", worker_id=worker.worker_id, error=str(exc)
             )
+            exitcode = getattr(getattr(worker, "proc", None), "exitcode", None)
 
-    def _recover_orphaned_tasks(self, worker: WorkerRecord) -> None:
-        """A dead worker must not take a queued, unclaimed job with it.
+        # 2) Honor late reports before deciding the fate of unresolved jobs.
+        self._flush_worker_events(worker)
 
-        Under the normal protocol the parent never dispatches to a worker that
-        is exiting, so this is a safety net for unexpected process death.
+        # 3) Contract-driven recovery of jobs linked to this worker.
+        self._recover_worker_jobs(worker, exitcode)
+
+        # 4) Release the slot and tear down the transport.
+        self.workers.pop(worker.worker_id, None)
+        self._close_worker_conns(worker)
+        self._events.add(
+            "worker_slot_released",
+            worker_id=worker.worker_id,
+            exitcode=exitcode,
+            reason=reason,
+            slots_used=len(self.workers),
+        )
+
+    def _recover_worker_jobs(
+        self, worker: WorkerRecord, exitcode: Optional[int]
+    ) -> None:
+        """Apply the crash policy to every job claimed by a dead worker.
+
+        The link is ``Job.claimed_by`` (set at dispatch), not the contents
+        of the task pipe: the parent never reads task messages back from the
+        child, so pipe inspection cannot tell which job the worker held.
         """
-        conn = getattr(worker, "task_conn", None)
-        if conn is None:
-            return
-        while True:
-            try:
-                ready = conn.poll()
-            except (OSError, EOFError):
-                return
-            if not ready:
-                return
-            try:
-                task = conn.recv()
-            except EOFError:
-                return
-            except (OSError, ValueError):
-                return
-            if task is None:
+        worker_id = worker.worker_id
+        for job in list(self.jobs.values()):
+            if job.claimed_by != worker_id:
                 continue
-            job_id = task.get("job_id")
-            job = self.jobs.get(job_id)
-            if job is None:
-                continue
-            if job.status is JobStatus.QUEUED and job.claimed_by == worker.worker_id:
+
+            if job.status is JobStatus.QUEUED:
+                # The 'claimed' (start confirmation) event was never applied
+                # (it was absent or only reachable after this flush, and the
+                # flush would have flipped the job to RUNNING).  The job has
+                # not started in this protocol -> hand it back to the queue
+                # under the SAME id so CI keeps querying the original job.
                 job.claimed_by = None
-                self._pending.appendleft(job_id)
+                # The fault directive belonged to the dead attempt only;
+                # the replacement run must execute the real job.
+                job.fault = None
+                if job.id not in self._pending:
+                    self._pending.appendleft(job.id)
                 self._events.add(
-                    "job_requeued", job_id=job_id, worker_id=worker.worker_id
+                    "job_requeued",
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    reason="start_confirmation_missing",
+                    exitcode=exitcode,
                 )
+
             elif job.status is JobStatus.RUNNING:
+                # The start confirmation was applied (or flushed above) but
+                # no terminal completion report arrived.  The process exited
+                # mid-job: mark failed with an explicit cause and do NOT
+                # requeue or auto-rerun.
                 job.status = JobStatus.FAILED
-                job.error = "worker process exited before reporting completion"
                 job.finished_at = time.time()
+                job.error = (
+                    f"worker process exited before reporting completion "
+                    f"(worker_id={worker_id}, exitcode={exitcode}); "
+                    "job was confirmed started and is not auto-retried"
+                )
                 self._counters["jobs_failed"] += 1
                 self._events.add(
-                    "job_failed_orphaned",
-                    job_id=job_id,
-                    worker_id=worker.worker_id,
+                    "job_failed_worker_exited",
+                    job_id=job.id,
+                    worker_id=worker_id,
+                    exitcode=exitcode,
+                    error=job.error,
                 )
+
+            # SUCCEEDED / FAILED / CANCELLED are terminal: the flushed
+            # completion report (or an earlier one) already decided the
+            # result, so reclamation must not overwrite it.
 
     def _dispatch_pending(self) -> None:
         if not self._pending:
@@ -539,7 +644,9 @@ class PoolManager:
             worker.current_job_id = job_id
             job.claimed_by = worker.worker_id
             try:
-                worker.task_conn.send({"job_id": job_id, "kind": job.kind})
+                worker.task_conn.send(
+                    {"job_id": job_id, "kind": job.kind, "fault": job.fault}
+                )
             except (BrokenPipeError, OSError, ValueError) as exc:
                 worker.assigned_job_id = None
                 worker.current_job_id = None
